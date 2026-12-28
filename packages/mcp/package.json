@@ -56,7 +56,7 @@
 		"node": ">=22.19.0"
 	},
 	"dependencies": {
-		"@earendil-works/pi-schema": "1.12.0",
+		"@earendil-works/pi-schema": "workspace:*",
 		"cross-spawn": "7.1.2"
 	},
 	"devDependencies": {
