@@ -23,12 +23,15 @@ import type {
 	Api,
 	AssistantMessage,
 	CacheRetention,
+	Citation,
 	ImageContent,
 	Message,
 	Model,
 	ProviderEnv,
 	ProviderHeaders,
 	ProviderStreams,
+	ServerToolName,
+	ServerToolUseContent,
 	SimpleStreamOptions,
 	StopReason,
 	StreamFunction,
@@ -36,6 +39,7 @@ import type {
 	TextContent,
 	Tool,
 	ToolResultMessage,
+	WebSearchResultRef,
 } from "../types.ts";
 import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { withCauseDetail } from "../utils/error-body.ts";
@@ -849,6 +853,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			stream.push({ type: "start", partial: output });
 
 			// Stream state per Anthropic block index, kept off the content blocks so it never reaches partials.
+			// A hosted `server_tool_use` block reuses the `arguments` stream for its input JSON.
 			const openBlocks = new Map<number, { contentIndex: number; arguments?: ToolCallArgumentsStream }>();
 			const openBlock = (anthropicIndex: number) => {
 				const open = openBlocks.get(anthropicIndex);
@@ -923,6 +928,69 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 							arguments: new ToolCallArgumentsStream(),
 						});
 						stream.push({ type: "toolcall_start", contentIndex: output.content.length - 1, partial: output });
+					} else if (event.content_block.type === "server_tool_use") {
+						// Anthropic-hosted tool call (today: web_search / web_fetch / etc).
+						// Only `web_search` is surfaced through the unified type for now;
+						// any other name is still tracked so the input stream doesn't crash,
+						// but we coerce the name into the unified union.
+						const cb = event.content_block;
+						const input = (cb.input as Record<string, unknown> | undefined) ?? undefined;
+						const initialQuery = typeof input?.query === "string" ? input.query : undefined;
+						output.content.push({
+							type: "serverToolUse",
+							id: cb.id,
+							name: cb.name === "web_search" ? "web_search" : (cb.name as ServerToolName),
+							status: "in_progress",
+							queries: initialQuery ? [initialQuery] : undefined,
+						});
+						// Always start the streaming scratch buffer empty. Anthropic
+						// emits the full input via `input_json_delta` events even when
+						// the initial `content_block_start` carries a placeholder `{}`,
+						// so seeding from `cb.input` would corrupt the accumulated JSON.
+						openBlocks.set(event.index, {
+							contentIndex: output.content.length - 1,
+							arguments: new ToolCallArgumentsStream(),
+						});
+						stream.push({
+							type: "server_tool_use_start",
+							contentIndex: output.content.length - 1,
+							partial: output,
+						});
+					} else if (event.content_block.type === "web_search_tool_result") {
+						// Pair the result block with the matching server_tool_use we already
+						// emitted. The result block itself is *not* pushed onto
+						// `output.content` nor registered in `openBlocks` — its data lives on the
+						// parent ServerToolUseContent, and later delta/stop events for its index
+						// find no open block and are dropped.
+						const cb = event.content_block;
+						const targetIndex = output.content.findIndex(
+							(c) => c.type === "serverToolUse" && c.id === cb.tool_use_id,
+						);
+						const target = targetIndex >= 0 ? (output.content[targetIndex] as ServerToolUseContent) : undefined;
+						if (target) {
+							const content = cb.content;
+							if (Array.isArray(content)) {
+								target.results = content.map(
+									(r): WebSearchResultRef => ({
+										url: r.url,
+										title: r.title,
+										pageAge: r.page_age ?? undefined,
+										encryptedContent: r.encrypted_content,
+									}),
+								);
+								target.status = "completed";
+							} else if (content && typeof content === "object" && "error_code" in content) {
+								target.status = "error";
+								target.errorCode = content.error_code;
+							}
+							target.signature = JSON.stringify(cb);
+							stream.push({
+								type: "server_tool_use_end",
+								contentIndex: targetIndex,
+								serverToolUse: target,
+								partial: output,
+							});
+						}
 					}
 				} else if (event.type === "content_block_delta") {
 					const open = openBlock(event.index);
@@ -953,6 +1021,37 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 								type: "toolcall_delta",
 								contentIndex: open.contentIndex,
 								delta: event.delta.partial_json,
+								partial: output,
+							});
+						} else if (open?.block.type === "serverToolUse" && open.arguments !== undefined) {
+							const query = open.arguments.append(event.delta.partial_json).query;
+							if (typeof query === "string") {
+								open.block.queries = [query];
+							}
+							stream.push({
+								type: "server_tool_use_delta",
+								contentIndex: open.contentIndex,
+								partial: output,
+							});
+						}
+					} else if (event.delta.type === "citations_delta") {
+						// Surface `web_search_result_location` citations onto the parent text
+						// block. Other citation kinds (page/char/search_result/...) aren't
+						// modeled yet — drop them silently.
+						const cit = event.delta.citation;
+						if (cit.type === "web_search_result_location" && open?.block.type === "text") {
+							const citation: Citation = {
+								url: cit.url,
+								title: cit.title ?? undefined,
+								citedText: cit.cited_text,
+								encryptedIndex: cit.encrypted_index,
+							};
+							open.block.citations = open.block.citations || [];
+							open.block.citations.push(citation);
+							stream.push({
+								type: "citation_added",
+								contentIndex: open.contentIndex,
+								citation,
 								partial: output,
 							});
 						}

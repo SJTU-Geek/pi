@@ -4,6 +4,7 @@ import type {
 	Response,
 	ResponseConfigurationUpdateItemParam,
 	ResponseCreateParamsStreaming,
+	ResponseFunctionWebSearch,
 	ResponseInput,
 	ResponseInputContent,
 	ResponseInputImage,
@@ -11,6 +12,7 @@ import type {
 	ResponseInputText,
 	ResponseOutputItem,
 	ResponseOutputMessage,
+	ResponseOutputText,
 	ResponseReasoningItem,
 	ResponseStreamEvent,
 	ResponseToolSearchOutputItemParam,
@@ -19,8 +21,11 @@ import { calculateCost } from "../models.ts";
 import type {
 	Api,
 	AssistantMessage,
+	Citation,
 	ImageContent,
 	Model,
+	NativeWebSearchOptions,
+	ServerToolUseContent,
 	StopReason,
 	StreamOptions,
 	SystemMessage,
@@ -31,6 +36,7 @@ import type {
 	ToolCall,
 	TranscriptContext,
 	Usage,
+	WebSearchResultRef,
 } from "../types.ts";
 import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import type { AssistantMessageEventStream } from "../utils/event-stream.ts";
@@ -150,7 +156,6 @@ export interface ConvertResponsesToolsOptions {
 	supportsOpenAIGrammarTools?: boolean;
 	toolSearchResult?: boolean;
 }
-
 // =============================================================================
 // Message conversion
 // =============================================================================
@@ -478,6 +483,59 @@ function renderResponsesTranscript<TApi extends Api>(
 // Tool conversion
 // =============================================================================
 
+function normalizeNativeWebSearch(
+	webSearch: boolean | NativeWebSearchOptions | undefined,
+): NativeWebSearchOptions | undefined {
+	if (!webSearch) return undefined;
+	if (webSearch === true) return {};
+	return webSearch;
+}
+
+/**
+ * Build the top-level hosted web search tool for a request. Kept out of `convertResponsesTools`
+ * on purpose: that function also renders incremental `additional_tools` and tool-search output
+ * declarations, which must never carry the built-in search tool.
+ */
+export function convertOpenAIWebSearchTool(
+	webSearch: boolean | NativeWebSearchOptions | undefined,
+): OpenAITool | undefined {
+	const config = normalizeNativeWebSearch(webSearch);
+	if (!config) return undefined;
+
+	if (config.allowedDomains?.length && config.blockedDomains?.length) {
+		throw new Error("OpenAI web search supports allowedDomains or blockedDomains, not both.");
+	}
+	if (config.blockedDomains?.length) {
+		throw new Error("OpenAI web search does not support blockedDomains. Use allowedDomains instead.");
+	}
+
+	const tool: OpenAITool = {
+		type: "web_search",
+	};
+
+	if (config.allowedDomains?.length) {
+		tool.filters = {
+			allowed_domains: config.allowedDomains,
+		};
+	}
+
+	if (config.searchContextSize) {
+		tool.search_context_size = config.searchContextSize;
+	}
+
+	if (config.userLocation) {
+		tool.user_location = {
+			type: config.userLocation.type ?? "approximate",
+			city: config.userLocation.city,
+			country: config.userLocation.country,
+			region: config.userLocation.region,
+			timezone: config.userLocation.timezone,
+		};
+	}
+
+	return tool;
+}
+
 export function convertResponsesTools(tools: readonly Tool[], options?: ConvertResponsesToolsOptions): OpenAITool[] {
 	const defaultStrict = options?.strict === undefined ? false : options.strict;
 	const supportsStrictMode = options?.supportsStrictMode ?? true;
@@ -535,10 +593,20 @@ type ToolCallInput =
 			unsent: string;
 	  };
 
+type ResponseOutputTextAnnotation = ResponseOutputText["annotations"][number];
+
+function normalizeWebSearchStatus(status: ResponseFunctionWebSearch["status"]): ServerToolUseContent["status"] {
+	if (status === "in_progress") return "in_progress";
+	if (status === "searching") return "searching";
+	if (status === "completed") return "completed";
+	return "error";
+}
+
 type ResponsesOutputSlot =
 	| { type: "thinking"; block: ThinkingContent; contentIndex: number }
 	| { type: "text"; block: TextContent; contentIndex: number }
-	| { type: "toolCall"; block: ToolCall; contentIndex: number; input: ToolCallInput };
+	| { type: "toolCall"; block: ToolCall; contentIndex: number; input: ToolCallInput }
+	| { type: "serverToolUse"; block: ServerToolUseContent; contentIndex: number };
 
 type ToolCallOutputSlot = Extract<ResponsesOutputSlot, { type: "toolCall" }>;
 
@@ -639,6 +707,22 @@ export async function processResponsesStream<TApi extends Api>(
 			outputSlots.set(outputIndex, slot);
 			stream.push({ type: "toolcall_start", contentIndex: slot.contentIndex, partial: output });
 			return slot;
+		}
+		if (item.type === "web_search_call") {
+			const block: ServerToolUseContent = {
+				type: "serverToolUse",
+				id: item.id,
+				name: "web_search",
+				status: normalizeWebSearchStatus(item.status),
+			};
+			output.content.push(block);
+			const slot = {
+				type: "serverToolUse",
+				block,
+				contentIndex: output.content.length - 1,
+			} satisfies ResponsesOutputSlot;
+			outputSlots.set(outputIndex, slot);
+			stream.push({ type: "server_tool_use_start", contentIndex: slot.contentIndex, partial: output });
 		}
 		return undefined;
 	};
@@ -807,6 +891,31 @@ export async function processResponsesStream<TApi extends Api>(
 			} else if (item.type === "message" && slot?.type === "text") {
 				slot.block.text = item.content?.map((c) => (c.type === "output_text" ? c.text : c.refusal)).join("") || "";
 				slot.block.textSignature = encodeTextSignatureV1(item.id, item.phase ?? undefined);
+				// Fold any url_citation annotations attached to the final message into the
+				// text block, deduplicating against citations that arrived via streaming
+				// `output_text.annotation.added` events.
+				for (const part of item.content) {
+					if (part.type !== "output_text" || !part.annotations) continue;
+					for (const annotation of part.annotations as ResponseOutputTextAnnotation[]) {
+						if (annotation.type !== "url_citation") continue;
+						if (!slot.block.citations) slot.block.citations = [];
+						const dedup = slot.block.citations;
+						const alreadyPresent = dedup.some(
+							(c) =>
+								c.url === annotation.url &&
+								c.startIndex === annotation.start_index &&
+								c.endIndex === annotation.end_index,
+						);
+						if (!alreadyPresent) {
+							dedup.push({
+								url: annotation.url,
+								title: annotation.title,
+								startIndex: annotation.start_index,
+								endIndex: annotation.end_index,
+							});
+						}
+					}
+				}
 				stream.push({
 					type: "text_end",
 					contentIndex: slot.contentIndex,
@@ -837,6 +946,43 @@ export async function processResponsesStream<TApi extends Api>(
 					partial: output,
 				});
 				outputSlots.delete(event.output_index);
+			} else if (item.type === "web_search_call") {
+				const slot = getSlot(event.output_index, "serverToolUse");
+				if (!slot) continue;
+				const block = slot.block;
+				if (block?.type === "serverToolUse") {
+					block.status = normalizeWebSearchStatus(item.status);
+					const action = item.action;
+					if (action?.type === "search") {
+						const queries =
+							action.queries && action.queries.length > 0
+								? action.queries
+								: action.query
+									? [action.query]
+									: undefined;
+						block.queries = queries;
+						block.action = {
+							type: "search",
+							query: action.query,
+							queries: action.queries,
+							sources: action.sources?.map((s) => ({ url: s.url })),
+						};
+						if (action.sources && action.sources.length > 0) {
+							block.results = action.sources.map((s): WebSearchResultRef => ({ url: s.url, title: "" }));
+						}
+					} else if (action?.type === "open_page") {
+						block.action = { type: "open_page", url: action.url ?? "" };
+					} else if (action?.type === "find_in_page") {
+						block.action = { type: "find_in_page", url: action.url, pattern: action.pattern };
+					}
+					block.signature = JSON.stringify(item);
+					stream.push({
+						type: "server_tool_use_end",
+						contentIndex: slot.contentIndex,
+						serverToolUse: block,
+						partial: output,
+					});
+				}
 			}
 		} else if (event.type === "response.completed" || event.type === "response.incomplete") {
 			finalizeResponse(event.response);
@@ -853,6 +999,42 @@ export async function processResponsesStream<TApi extends Api>(
 					? `incomplete: ${details.reason}`
 					: "Unknown error (no error details in response)";
 			throw new Error(msg);
+		} else if (
+			event.type === "response.web_search_call.in_progress" ||
+			event.type === "response.web_search_call.searching" ||
+			event.type === "response.web_search_call.completed"
+		) {
+			const slot = getSlot(event.output_index, "serverToolUse");
+			if (!slot) continue;
+			const block = slot.block;
+			if (block?.type === "serverToolUse") {
+				if (event.type === "response.web_search_call.in_progress") {
+					block.status = "in_progress";
+				} else if (event.type === "response.web_search_call.searching") {
+					block.status = "searching";
+				} else {
+					block.status = "completed";
+				}
+				stream.push({ type: "server_tool_use_delta", contentIndex: slot.contentIndex, partial: output });
+			}
+		} else if (event.type === "response.output_text.annotation.added") {
+			const annotation = event.annotation as ResponseOutputTextAnnotation | undefined;
+			if (annotation?.type === "url_citation") {
+				const slot = getSlot(event.output_index, "text");
+				if (!slot) continue;
+				const block = slot.block;
+				if (block?.type === "text") {
+					const citation: Citation = {
+						url: annotation.url,
+						title: annotation.title,
+						startIndex: annotation.start_index,
+						endIndex: annotation.end_index,
+					};
+					block.citations = block.citations || [];
+					block.citations.push(citation);
+					stream.push({ type: "citation_added", contentIndex: slot.contentIndex, citation, partial: output });
+				}
+			}
 		}
 	}
 	if (!sawTerminalResponseEvent) {

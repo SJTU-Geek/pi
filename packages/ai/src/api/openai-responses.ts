@@ -25,7 +25,11 @@ import { getDeclaredTools, resolveTranscript } from "../utils/transcript.ts";
 import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
-import { prepareResponsesPrompt, processResponsesStream } from "./openai-responses-shared.ts";
+import {
+	convertOpenAIWebSearchTool,
+	prepareResponsesPrompt,
+	processResponsesStream,
+} from "./openai-responses-shared.ts";
 import { buildBaseOptions, resolveSamplingParams } from "./simple-options.ts";
 
 const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
@@ -341,6 +345,8 @@ function buildParams(
 	grammarToolInputProperties: ReadonlyMap<string, string>,
 	configurationUpdateEffort: string | undefined,
 ) {
+	type ResponseInclude = NonNullable<ResponseCreateParamsStreaming["include"]>[number];
+	const include = new Set<ResponseInclude>();
 	const { input, requestTools } = prepareResponsesPrompt(model, context, OPENAI_TOOL_CALL_PROVIDERS, {
 		grammarToolInputProperties,
 		supportsMidConvoSystemMessages: compat.supportsMidConvoSystemMessages,
@@ -379,7 +385,16 @@ function buildParams(
 		params.service_tier = options.serviceTier;
 	}
 
-	if (requestTools.length > 0) params.tools = requestTools;
+	// The hosted search tool is a top-level request tool only; it never goes through
+	// `prepareResponsesPrompt`, whose declarations also feed incremental tool changes.
+	const tools = [...requestTools];
+	const webSearchTool = convertOpenAIWebSearchTool(options?.nativeTools?.webSearch);
+	if (webSearchTool) tools.push(webSearchTool);
+	if (tools.length > 0) params.tools = tools;
+	if (options?.nativeTools?.webSearch) {
+		include.add("web_search_call.action.sources");
+		include.add("web_search_call.results");
+	}
 
 	if (options?.toolChoice !== undefined) {
 		params.tool_choice = options.toolChoice;
@@ -396,19 +411,23 @@ function buildParams(
 				effort: effort as NonNullable<typeof params.reasoning>["effort"],
 				summary: options?.reasoningSummary || "auto",
 			};
-			params.include = ["reasoning.encrypted_content"];
+			include.add("reasoning.encrypted_content");
 		} else if (model.provider !== "github-copilot" && model.thinkingLevelMap?.off !== null) {
 			params.reasoning = {
 				effort: (model.thinkingLevelMap?.off ?? "none") as NonNullable<typeof params.reasoning>["effort"],
 			};
 		}
-		if (model.provider === "xai") params.include = ["reasoning.encrypted_content"];
+		if (model.provider === "xai") include.add("reasoning.encrypted_content");
 	}
 
 	// Last so model and request sampling parameters override named request fields.
 	const samplingParams = resolveSamplingParams(model, reasoningEffort ?? "off", options?.samplingParams);
 	if (samplingParams) {
 		Object.assign(params, samplingParams);
+	}
+
+	if (include.size > 0) {
+		params.include = [...include];
 	}
 
 	return params;

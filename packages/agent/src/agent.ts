@@ -6,6 +6,7 @@ import {
 	type ImageContent,
 	type Message,
 	type Model,
+	type NativeToolsOptions,
 	type SimpleStreamOptions,
 	type TextContent,
 	type ThinkingBudgets,
@@ -146,6 +147,7 @@ export interface AgentOptions {
 	 * headers.
 	 */
 	identity?: ClientIdentity;
+	nativeTools?: NativeToolsOptions;
 }
 
 class PendingMessageQueue {
@@ -238,6 +240,8 @@ export class Agent {
 	public toolExecution: ToolExecutionMode;
 	/** Request identity forwarded to the stream function, over `DEFAULT_AGENT_IDENTITY`. */
 	public identity?: ClientIdentity;
+	/** Vendor-provided Tools */
+	private nativeTools?: NativeToolsOptions;
 
 	constructor(options: AgentOptions) {
 		// Older compiled consumers may omit options or streamFn even though the current API requires them.
@@ -265,6 +269,7 @@ export class Agent {
 		this.maxRetryDelayMs = runtimeOptions.maxRetryDelayMs;
 		this.toolExecution = runtimeOptions.toolExecution ?? "parallel";
 		this.identity = runtimeOptions.identity;
+		this.nativeTools = runtimeOptions.nativeTools;
 	}
 
 	/**
@@ -492,6 +497,7 @@ export class Agent {
 			maxRetryDelayMs: this.maxRetryDelayMs,
 			identity: this.identity,
 			toolExecution: this.toolExecution,
+			nativeTools: this.nativeTools,
 			beforeToolCall: this.beforeToolCall,
 			afterToolCall: this.afterToolCall,
 			missingToolError: this.missingToolError,

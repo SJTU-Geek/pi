@@ -35,7 +35,12 @@ import { getDeclaredTools, normalizeContext, resolveTranscript } from "../utils/
 import { uuidv7 } from "../utils/uuid.ts";
 import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
-import { convertResponsesMessages, prepareResponsesPrompt, processResponsesStream } from "./openai-responses-shared.ts";
+import {
+	convertOpenAIWebSearchTool,
+	convertResponsesMessages,
+	prepareResponsesPrompt,
+	processResponsesStream,
+} from "./openai-responses-shared.ts";
 import { buildBaseOptions } from "./simple-options.ts";
 
 // ============================================================================
@@ -567,6 +572,13 @@ function buildRequestBody(
 	grammarToolInputProperties: ReadonlyMap<string, string>,
 	configurationUpdateEffort: string | undefined,
 ): RequestBody {
+	const include = new Set<string>(["reasoning.encrypted_content"]);
+
+	if (options?.nativeTools?.webSearch) {
+		include.add("web_search_call.action.sources");
+		include.add("web_search_call.results");
+	}
+
 	const supportsStrictMode = model.compat?.supportsStrictMode ?? true;
 	const supportsOpenAIGrammarTools = model.compat?.supportsOpenAIGrammarTools ?? false;
 	const supportsAdditionalTools = model.compat?.supportsAdditionalTools ?? false;
@@ -596,7 +608,7 @@ function buildRequestBody(
 		stream: true,
 		input,
 		text: { verbosity: options?.textVerbosity || "low" },
-		include: ["reasoning.encrypted_content"],
+		include: [...include],
 		prompt_cache_key: cacheSessionId,
 		tool_choice: options?.toolChoice ?? "auto",
 		parallel_tool_calls: true,
@@ -614,7 +626,12 @@ function buildRequestBody(
 		body.service_tier = options.serviceTier;
 	}
 
-	if (requestTools.length > 0) body.tools = requestTools;
+	// The hosted search tool is a top-level request tool only; it never goes through
+	// `prepareResponsesPrompt`, whose declarations also feed incremental tool changes.
+	const tools = [...requestTools];
+	const webSearchTool = convertOpenAIWebSearchTool(options?.nativeTools?.webSearch);
+	if (webSearchTool) tools.push(webSearchTool);
+	if (tools.length > 0) body.tools = tools;
 
 	if (options?.reasoningEffort !== undefined) {
 		const effort = requestEffortBaseline ?? resolveReasoningEffort(model, options.reasoningEffort);

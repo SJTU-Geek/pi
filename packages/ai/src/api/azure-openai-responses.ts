@@ -11,7 +11,11 @@ import { getDeclaredTools, resolveTranscript } from "../utils/transcript.ts";
 import { type AzureEndpointOptions, resolveAzureConfig, resolveDeploymentName } from "./azure-openai-config.ts";
 import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
-import { prepareResponsesPrompt, processResponsesStream } from "./openai-responses-shared.ts";
+import {
+	convertOpenAIWebSearchTool,
+	prepareResponsesPrompt,
+	processResponsesStream,
+} from "./openai-responses-shared.ts";
 import { buildBaseOptions, resolveSamplingParams } from "./simple-options.ts";
 
 const AZURE_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode", "azure"]);
@@ -206,7 +210,19 @@ function buildParams(
 		params.temperature = options?.temperature;
 	}
 
-	if (requestTools.length > 0) params.tools = requestTools;
+	type ResponseInclude = NonNullable<ResponseCreateParamsStreaming["include"]>[number];
+	const include = new Set<ResponseInclude>();
+	if (options?.nativeTools?.webSearch) {
+		include.add("web_search_call.action.sources");
+		include.add("web_search_call.results");
+	}
+
+	// The hosted search tool is a top-level request tool only; it never goes through
+	// `prepareResponsesPrompt`, whose declarations also feed incremental tool changes.
+	const tools = [...requestTools];
+	const webSearchTool = convertOpenAIWebSearchTool(options?.nativeTools?.webSearch);
+	if (webSearchTool) tools.push(webSearchTool);
+	if (tools.length > 0) params.tools = tools;
 	if (options?.toolChoice !== undefined) {
 		params.tool_choice = options.toolChoice;
 	}
@@ -221,12 +237,16 @@ function buildParams(
 				effort: effort as NonNullable<typeof params.reasoning>["effort"],
 				summary: options?.reasoningSummary || "auto",
 			};
-			params.include = ["reasoning.encrypted_content"];
+			include.add("reasoning.encrypted_content");
 		} else if (model.thinkingLevelMap?.off !== null) {
 			params.reasoning = {
 				effort: (model.thinkingLevelMap?.off ?? "none") as NonNullable<typeof params.reasoning>["effort"],
 			};
 		}
+	}
+
+	if (include.size > 0) {
+		params.include = [...include];
 	}
 
 	// Last so model and request sampling parameters override named request fields.

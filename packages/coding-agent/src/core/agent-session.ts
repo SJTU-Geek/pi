@@ -38,6 +38,7 @@ import type {
 	AuthResult,
 	ImageContent,
 	Model,
+	NativeToolsOptions,
 	ProviderHeaders,
 	SystemMessage,
 	TextContent,
@@ -301,6 +302,7 @@ export interface AgentSessionConfig {
 	allowedToolNames?: string[];
 	/** Optional denylist of tool names or patterns. When provided, matching tools are not exposed. */
 	excludedToolNames?: string[];
+	nativeTools?: NativeToolsOptions;
 	/**
 	 * Override base tools (useful for custom runtimes).
 	 *
